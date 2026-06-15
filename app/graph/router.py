@@ -1,90 +1,72 @@
 # app/graph/router.py
 
 """
-Conditional routing: decides which node runs next based on state.
+Conditional routing for the research agent graph.
 
-The should_continue function is called after gap_analysis_node,
-and it returns the name of the next node to execute.
+The router is called after gap_analysis_node and turns state signals into the
+next node name.
 """
 
-from typing import Literal
-from app.graph.state import StateDict
 import logging
+from typing import Literal
+
+from app.graph.state import StateDict
 
 logger = logging.getLogger(__name__)
 
-# No magic strings — explicit Literal type for all valid routing targets
 RoutingDecision = Literal[
     "paper_collection",
     "clarification",
     "human_input",
-    "synthesis"
+    "synthesis",
 ]
 
 
 def should_continue(state: StateDict) -> RoutingDecision:
     """
-    The brainstem of the agent — turns continuous signals in state
-    into a discrete choice of next node.
-
-    Priority order (top = highest priority):
-    1. HITL resume path   — awaiting_user_input → human_input
-    2. Hard stop          — max_iterations reached → synthesis
-    3. Error / bad state  — status=error or no strategy → synthesis
-    4. No papers at all   — status=no_results → clarification
-    5. Empty corpus       — no_papers_to_rank/analyze → synthesis
-    6. Gaps resolved      — gaps_resolved → synthesis
-    7. Loop detection     — repeated/failed queries → clarification
-    8. Default            — keep collecting papers
+    Route by priority:
+    1. HITL resume path
+    2. Hard stop
+    3. Error or invalid state
+    4. No papers
+    5. Empty corpus
+    6. Gaps resolved
+    7. Loop detection
+    8. Continue research
     """
-
-    # ── 1. HITL RESUME PATH (must be first — never skip human answers) ──
-    if state["status"] == "awaiting_user_input":
-        logger.info("should_continue: HITL resume → human_input")
+    if state.get("user_answers") or state["status"] == "awaiting_user_input":
+        logger.info("should_continue: HITL resume -> human_input")
         return "human_input"
 
-    # ── 2. HARD STOP ──
-    if state["iteration_count"] >= state["max_iterations"]:
-        logger.info(
-            f"should_continue: max_iterations ({state['max_iterations']}) reached"
-        )
+    max_iterations = state.get("max_iterations", 5)
+    if state["iteration_count"] >= max_iterations:
+        logger.info("should_continue: max_iterations (%s) reached", max_iterations)
         return "synthesis"
 
-    # ── 3. ERROR / STRUCTURALLY INVALID STATE ──
     if state["status"] == "error" or not state.get("strategy"):
         logger.warning(
-            f"should_continue: error or missing strategy → synthesis | "
-            f"last_error={state.get('last_error')}"
+            "should_continue: error or missing strategy -> synthesis | last_error=%s",
+            state.get("last_error"),
         )
         return "synthesis"
 
-    # ── 4. NO PAPERS FOUND AT ALL ──
     if state["status"] == "no_results":
-        logger.info("should_continue: no papers found → clarification")
+        logger.info("should_continue: no papers found -> clarification")
         return "clarification"
 
-    # ── 5. EMPTY CORPUS (ranking/analysis had nothing to work with) ──
     if state["status"] in ("no_papers_to_analyze", "no_papers_to_rank"):
-        logger.info(f"should_continue: empty corpus ({state['status']}) → synthesis")
+        logger.info("should_continue: empty corpus (%s) -> synthesis", state["status"])
         return "synthesis"
 
-    # ── 6. GAPS RESOLVED ──
     if state["status"] == "gaps_resolved":
-        logger.info("should_continue: gaps resolved → synthesis")
+        logger.info("should_continue: gaps resolved -> synthesis")
         return "synthesis"
 
-    # ── 7. LOOP DETECTION ──
-    # If the planner keeps generating queries we've already tried or
-    # that have already failed — escalate to clarification instead of
-    # sending the agent back into a dead-end search loop
     failed = set(state.get("failed_searches", []))
     tried = set(state.get("search_queries_tried", []))
     if failed and failed == tried:
-        logger.warning(
-            "should_continue: all tried queries have failed → clarification"
-        )
+        logger.warning("should_continue: all tried queries have failed -> clarification")
         return "clarification"
 
-    # ── 8. DEFAULT: keep researching ──
-    logger.info("should_continue: continuing research loop → paper_collection")
+    logger.info("should_continue: continuing research loop -> paper_collection")
     return "paper_collection"

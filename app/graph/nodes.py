@@ -1,46 +1,47 @@
+# app/graph/nodes.py
+
 """
 Node functions for the research agent graph.
 
-Each node:
-- Takes StateDict as input
-- Returns dict[str, Any] with only the fields it updates
-- LangGraph reducers merge updates (append for lists, overwrite for others)
-- Has try-except to set status="error" on failure
-- Is async for I/O-bound work (LLM calls, tool calls)
-
-M10 additions:
-  - clarification_node: now returns typed ClarifyingQuestion Pydantic objects
-  - human_input_node: merges user answers into conversation_history
+Contract:
+- Each node is `async def name(state: StateDict) -> dict[str, Any]`
+- Returns only the fields it updates (LangGraph reducers merge)
+- Never raises — on error returns {"status": "error", "last_error": "..."}
+- iteration_count is incremented ONLY by planning_node (start of each cycle)
 """
 
 import asyncio
+import json
 import logging
-import tiktoken
-from typing import Any, Optional, List
-from datetime import datetime
+import re
+from typing import Any, List
 
+import tiktoken
+
+from app.config import settings
+from app.graph.state import StateDict
 from app.schemas.models import (
-    ResearchStrategy,
-    RankedPaper,
-    KnowledgeGap,
-    ResearchBrief,
-    PaperMetadata,
     CitationData,
     ClarifyingQuestion,
+    ClarifyingQuestionList,
+    KnowledgeGap,
+    PaperMetadata,
+    RankedPaper,
+    ResearchBrief,
+    ResearchStrategy,
 )
-from app.config import settings
 from app.services.llm import llm
+from app.services.structured import structured_invoke
 from app.tools.definitions import (
     arxiv_search_tool,
-    semantic_scholar_tool,
-    paper_ranker_tool,
+    semantic_scholar_search_tool,
     gap_analyzer_tool,
+    paper_ranker_tool,
+    semantic_scholar_tool,
 )
-from app.graph.state import StateDict
 
 logger = logging.getLogger(__name__)
 
-# Token threshold: if conversation_history exceeds this, compress old turns
 HISTORY_TOKEN_THRESHOLD = 2000
 
 
@@ -49,83 +50,59 @@ HISTORY_TOKEN_THRESHOLD = 2000
 # ============================================================================
 
 async def planning_node(state: StateDict) -> dict[str, Any]:
-    """
-    Create a research strategy by decomposing the goal into topics.
-
-    CoALA fix: assembles working memory from all 4 memory types before calling LLM:
-    - Semantic:    goal, user_preferences
-    - Procedural:  failed_searches (what NOT to retry)
-    - Episodic:    conversation_history (user clarifications)
-    - Semantic:    already-collected paper titles (avoid topic overlap)
-
-    Input: goal, user_preferences, failed_searches, conversation_history, papers
-    Output: ResearchStrategy with topics, date_range, ranking_criteria, search_depth
-    """
+    """Decompose the goal into a typed ResearchStrategy."""
     try:
-        logger.info(f"planning_node: decomposing goal '{state['goal']}'")
-
-        iteration = state["iteration_count"]
-
-        failed = state.get("failed_searches", [])
-        failed_context = (
-            f"\nFailed searches (DO NOT retry these): {failed}"
-            if failed else ""
+        iteration = state.get("iteration_count", 0)
+        logger.info(
+            f"planning_node: iteration {iteration + 1} for goal '{state.get('goal')}'"
         )
 
-        history = state.get("conversation_history", [])
-        user_messages = [m["content"] for m in history if m.get("role") == "user"]
-        history_context = (
-            f"\nUser clarifications so far: {user_messages}"
-            if user_messages else ""
+        failed = state.get("failed_searches", []) or []
+        failed_ctx = f"\nFailed searches (DO NOT retry): {failed}" if failed else ""
+
+        history = state.get("conversation_history", []) or []
+        user_msgs = [m.get("content", "") for m in history if m.get("role") == "user"]
+        history_ctx = (
+            f"\nUser clarifications so far: {user_msgs}" if user_msgs else ""
         )
 
-        collected_topics = list({p.title[:40] for p in state.get("papers", [])})
-        collected_context = (
-            f"\nTopics already covered (avoid duplicating): {collected_topics[:10]}"
-            if collected_topics else ""
+        covered = sorted({(p.title or "")[:40] for p in state.get("papers", []) or []})
+        covered_ctx = (
+            f"\nTopics already covered (avoid duplicating): {covered[:10]}"
+            if covered else ""
         )
 
-        system_prompt = f"""
-You are a research strategist. Iteration {iteration + 1} of research.
+        prompt = f"""You are a research strategist. Iteration {iteration + 1}.
 
-Research Goal: {state['goal']}
+Research Goal: {state.get('goal', '')}
 
-User Preferences: {state.get('user_preferences', {})}
-{failed_context}
-{history_context}
-{collected_context}
+User Preferences: {state.get('user_preferences', {}) or {}}
+{failed_ctx}
+{history_ctx}
+{covered_ctx}
 
 Create a strategy with NEW topics not already covered above:
 1. Topics (3-5 specific topics to search for)
-2. Date range (start/end for paper filtering)
-3. Ranking criteria (what matters: citations, recency, relevance)
-4. Search depth (broad=shallow/wide, balanced=normal, deep=thorough/narrow)
-
-Return ONLY valid JSON, no other text.
+2. Date range (start/end for paper filtering, YYYY-MM-DD, optional)
+3. Ranking criteria ("balanced" | "citations" | "recency" | "relevance")
+4. Search depth ("broad" | "balanced" | "deep")
 """
 
-        structured_llm = llm.with_structured_output(ResearchStrategy)
+        strategy: ResearchStrategy = await structured_invoke(prompt, ResearchStrategy)
 
-        strategy = await asyncio.to_thread(
-            structured_llm.invoke,
-            system_prompt,
-        )
+        if not strategy.topics:
+            raise ValueError("planning_node: strategy has no topics")
 
-        logger.info(f"planning_node: created strategy with topics {strategy.topics}")
-
+        logger.info(f"planning_node: topics={strategy.topics}")
         return {
             "strategy": strategy,
             "status": "strategy_created",
-            "iteration_count": state["iteration_count"] + 1,
+            "iteration_count": iteration + 1,
         }
 
     except Exception as e:
-        logger.error(f"planning_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"planning_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"planning_node failed: {e}")
+        return {"status": "error", "last_error": f"planning_node: {e}"}
 
 
 # ============================================================================
@@ -133,166 +110,152 @@ Return ONLY valid JSON, no other text.
 # ============================================================================
 
 async def paper_collection_node(state: StateDict) -> dict[str, Any]:
-    """
-    Collect papers by searching ArXiv with multiple queries in parallel.
-
-    Input: strategy (with topics)
-    Output: papers (List[RankedPaper] appended via operator.add reducer)
-    """
+    """Search ArXiv (fallback to Semantic Scholar) per topic, then fetch citations."""
     try:
-        if not state.get("strategy"):
-            logger.error("paper_collection_node: no strategy found")
-            return {
-                "status": "no_results",
-                "last_error": "No research strategy",
-            }
+        strategy: ResearchStrategy = state.get("strategy")
+        if not strategy:
+            return {"status": "no_results", "last_error": "no strategy"}
 
-        strategy = state["strategy"]
-        logger.info(f"paper_collection_node: collecting papers for topics {strategy.topics}")
+        logger.info(f"paper_collection_node: collecting for topics {strategy.topics}")
 
-        topics_text = "\n".join([f"- {t}" for t in strategy.topics])
-
-        query_generation_prompt = f"""
-Given these research topics:
+        topics_text = "\n".join(f"- {t}" for t in strategy.topics)
+        query_prompt = f"""Given these research topics:
 {topics_text}
 
-Generate 3-5 specific search queries for ArXiv that would find relevant papers.
-Each query should be 2-5 words, focused, and distinct from others.
-
-Return ONLY a JSON array of strings like: ["query1", "query2", "query3"]
-No other text.
+Generate 3-5 specific, distinct ArXiv search queries (2-5 words each).
+Return ONLY a JSON array of strings, e.g. ["query1", "query2"].
 """
 
-        query_response = await asyncio.to_thread(
-            llm.invoke,
-            query_generation_prompt,
-        )
+        query_response = await asyncio.to_thread(llm.invoke, query_prompt)
+        raw_text = getattr(query_response, "content", str(query_response))
 
-        import json
-        import re
         try:
-            if hasattr(query_response, "content"):
-                response_text = query_response.content
-            else:
-                response_text = str(query_response)
-
-            json_match = re.search(r'\[.*\]', response_text, re.DOTALL)
-            if json_match:
-                search_queries = json.loads(json_match.group())
-            else:
+            match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+            search_queries: List[str] = (
+                json.loads(match.group()) if match else strategy.topics
+            )
+            if not isinstance(search_queries, list):
                 search_queries = strategy.topics
-        except Exception as e:
-            logger.warning(f"Failed to parse LLM query response: {e}, using topics as fallback")
+        except Exception:
             search_queries = strategy.topics
 
-        logger.info(f"paper_collection_node: generated queries {search_queries}")
+        logger.info(f"paper_collection_node: queries={search_queries}")
 
-        search_results = []
+        # Sequential searches with ArXiv → Semantic Scholar fallback
+        search_queries = search_queries[:3]
+        search_results: list = []
         for q in search_queries:
             try:
-                res = await arxiv_search_tool.coroutine(
-                    query=q,
-                    max_results=20,
-                    date_range_start=strategy.date_range_start,
-                    date_range_end=strategy.date_range_end,
-                )
+                res = await arxiv_search_tool.ainvoke({
+                    "query": q,
+                    "max_results": 15,
+                    "date_range_start": strategy.date_range_start,
+                    "date_range_end": strategy.date_range_end,
+                })
+                if not res:
+                    logger.info(
+                        f"paper_collection_node: ArXiv empty for '{q}', "
+                        f"falling back to Semantic Scholar"
+                    )
+                    res = await semantic_scholar_search_tool.ainvoke({
+                        "query": q,
+                        "max_results": 15,
+                    })
                 search_results.append(res)
-                await asyncio.sleep(1.0)
             except Exception as e:
+                logger.warning(f"paper_collection_node: search '{q}' failed: {e}")
                 search_results.append(e)
 
-        all_papers = []
-        for i, result in enumerate(search_results):
-            if isinstance(result, Exception):
-                logger.error(f"Query {search_queries[i]} failed: {result}")
-            else:
-                all_papers.extend(result)
-
-        logger.info(f"paper_collection_node: found {len(all_papers)} papers")
+        all_papers: List[PaperMetadata] = []
+        failed_queries: List[str] = []
+        for q, res in zip(search_queries, search_results):
+            if isinstance(res, Exception) or not res:
+                failed_queries.append(q)
+                continue
+            all_papers.extend(res)
 
         if not all_papers:
             return {
                 "status": "no_results",
-                "last_error": f"No papers found for queries: {search_queries}",
+                "last_error": f"no papers for queries: {search_queries}",
                 "search_queries_tried": search_queries,
+                "failed_searches": failed_queries,
             }
 
-        citation_tasks = [
-            semantic_scholar_tool.coroutine(paper.arxiv_id)
-            for paper in all_papers
-        ]
-        citation_results = await asyncio.gather(*citation_tasks, return_exceptions=True)
+        # Deduplicate by arxiv_id
+        seen: set[str] = set()
+        deduped: List[PaperMetadata] = []
+        for p in all_papers:
+            if p.arxiv_id and p.arxiv_id not in seen:
+                seen.add(p.arxiv_id)
+                deduped.append(p)
 
-        ranked_papers = []
-        for paper, citation_result in zip(all_papers, citation_results):
-            if isinstance(citation_result, Exception):
-                citation_data = CitationData(citation_count=0, influential_citation_count=0, h_index=0)
-            else:
-                citation_data = citation_result
+        
+        # Throttle citation lookups — Semantic Scholar free tier is strict.
+        sem = asyncio.Semaphore(2)
 
-            ranked_paper = RankedPaper(
-                arxiv_id=paper.arxiv_id,
-                title=paper.title,
-                authors=paper.authors,
-                abstract=paper.abstract,
-                published_date=paper.published_date,
-                url=paper.pdf_url,
-                citation_count=citation_data.citation_count,
-                relevance_score=0.5,
-                recency_score=0.5,
-                composite_rank_score=0.0,
-                rank_position=1,
+        async def _cited(pid: str):
+            async with sem:
+                await asyncio.sleep(0.5)
+                return await semantic_scholar_tool.ainvoke({"arxiv_id": pid})
+
+        cit_results = await asyncio.gather(
+            *[_cited(p.arxiv_id) for p in deduped], return_exceptions=True
+        )
+
+        ranked_papers: List[RankedPaper] = []
+        for paper, cit in zip(deduped, cit_results):
+            citation_data: CitationData = (
+                cit if isinstance(cit, CitationData) else CitationData()
             )
-            ranked_papers.append(ranked_paper)
+            ranked_papers.append(
+                RankedPaper(
+                    arxiv_id=paper.arxiv_id,
+                    title=paper.title,
+                    authors=paper.authors,
+                    abstract=paper.abstract,
+                    published_date=paper.published_date,
+                    url=paper.url or paper.pdf_url,
+                    citation_count=citation_data.citation_count,
+                    relevance_score=0.5,
+                    recency_score=0.5,
+                    composite_rank_score=0.0,
+                    rank_position=1,
+                )
+            )
 
         return {
             "papers": ranked_papers,
+            "search_queries_tried": list(search_queries),
+            "failed_searches": failed_queries,
             "status": "papers_collected",
-            "search_queries_tried": search_queries,
-            "iteration_count": state["iteration_count"] + 1,
         }
 
     except Exception as e:
-        logger.error(f"paper_collection_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"paper_collection_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"paper_collection_node failed: {e}")
+        return {"status": "error", "last_error": f"paper_collection_node: {e}"}
 
 
 # ============================================================================
 # NODE 3: RANKING_NODE
 # ============================================================================
 
-def ranking_node(state: StateDict) -> dict[str, Any]:
-    """
-    Rank papers by composite score (citation + recency + relevance).
-    Writes to ranked_papers (separate field) — NOT back to papers.
-    """
+async def ranking_node(state: StateDict) -> dict[str, Any]:
+    """Compute composite scores and write to ranked_papers."""
     try:
-        if not state.get("papers"):
-            logger.warning("ranking_node: no papers to rank")
+        papers: List[RankedPaper] = state.get("papers") or []
+        if not papers:
             return {"status": "no_papers_to_rank"}
 
-        papers = state["papers"]
         logger.info(f"ranking_node: ranking {len(papers)} papers")
-
-        ranked = paper_ranker_tool.func(papers)
-
-        return {
-            "ranked_papers": ranked,
-            "status": "papers_ranked",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        ranked = await asyncio.to_thread(
+            paper_ranker_tool.invoke, {"papers": papers}
+        )
+        return {"ranked_papers": ranked, "status": "papers_ranked"}
 
     except Exception as e:
-        logger.error(f"ranking_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"ranking_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"ranking_node failed: {e}")
+        return {"status": "error", "last_error": f"ranking_node: {e}"}
 
 
 # ============================================================================
@@ -300,104 +263,58 @@ def ranking_node(state: StateDict) -> dict[str, Any]:
 # ============================================================================
 
 async def context_budgeting_node(state: StateDict) -> dict[str, Any]:
-    """
-    Prune agent state BEFORE gap_analysis_node sees it.
-
-    1. ranked_papers > 20      → keep top-20 by composite_rank_score
-    2. conversation_history    → token-aware trigger (> HISTORY_TOKEN_THRESHOLD)
-                                  summarize old turns → summarized_history
-    3. gaps > 5                → keep top-5 unresolved gaps
-    """
+    """Prune state before gap_analysis sees it."""
     try:
-        enc = tiktoken.encoding_for_model("gpt-4")
+        enc = tiktoken.get_encoding("cl100k_base")
         updates: dict[str, Any] = {}
 
-        # 1. PRUNE PAPERS
-        ranked_papers = state.get("ranked_papers") or []
-        if len(ranked_papers) > 20:
-            before_tokens = len(enc.encode(
-                " ".join(p.title + " " + p.abstract for p in ranked_papers)
-            ))
-            ranked_papers = sorted(
-                ranked_papers,
-                key=lambda p: p.composite_rank_score,
-                reverse=True
+        ranked = state.get("ranked_papers") or []
+        if len(ranked) > 20:
+            updates["ranked_papers"] = sorted(
+                ranked, key=lambda p: p.composite_rank_score, reverse=True
             )[:20]
-            after_tokens = len(enc.encode(
-                " ".join(p.title + " " + p.abstract for p in ranked_papers)
-            ))
-            logger.info(
-                f"context_budgeting_node: papers {len(state.get('ranked_papers', []))} → 20 | "
-                f"tokens {before_tokens} → {after_tokens}"
-            )
-            updates["ranked_papers"] = ranked_papers
+            logger.info(f"context_budgeting_node: papers {len(ranked)} → 20")
 
-        # 2. SUMMARIZE CONVERSATION HISTORY (token-aware trigger)
-        history = state.get("conversation_history", [])
+        history = state.get("conversation_history") or []
         history_text = " ".join(m.get("content", "") for m in history)
         history_tokens = len(enc.encode(history_text))
 
-        if history_tokens > HISTORY_TOKEN_THRESHOLD:
-            old_turns = history[:-4]
-            recent_turns = history[-4:]
-
+        if history_tokens > HISTORY_TOKEN_THRESHOLD and len(history) > 4:
+            old, recent = history[:-4], history[-4:]
             old_text = "\n".join(
-                f"{m.get('role', 'unknown')}: {m.get('content', '')}"
-                for m in old_turns
+                f"{m.get('role','user')}: {m.get('content','')}" for m in old
             )
-
-            before_history_tokens = len(enc.encode(old_text))
-
-            summary_prompt = f"""Summarize this research conversation history concisely (3-5 sentences).
-Preserve: key user preferences, important clarifications, what topics were ruled out.
-Discard: filler, repetition, back-and-forth confirmations.
-
-History:
-{old_text}
-
-Return ONLY the summary, no other text."""
-
-            summary_response = await asyncio.to_thread(llm.invoke, summary_prompt)
-            summary_text = (
-                summary_response.content
-                if hasattr(summary_response, "content")
-                else str(summary_response)
+            summary_prompt = (
+                "Summarize this research conversation history concisely (3-5 sentences).\n"
+                "Preserve: user preferences, key clarifications, ruled-out topics.\n\n"
+                f"History:\n{old_text}\n\nReturn ONLY the summary."
             )
+            summary_resp = await asyncio.to_thread(llm.invoke, summary_prompt)
+            summary_text = getattr(summary_resp, "content", str(summary_resp))
 
-            after_history_tokens = len(enc.encode(summary_text))
+            existing = state.get("summarized_history") or ""
+            updates["summarized_history"] = (
+                f"{existing}\n\n[Archived turns]: {summary_text}".strip()
+            )
+            updates["conversation_history"] = recent
             logger.info(
-                f"context_budgeting_node: history tokens {before_history_tokens} → "
-                f"{after_history_tokens} (trigger threshold={HISTORY_TOKEN_THRESHOLD})"
+                f"context_budgeting_node: history tokens {history_tokens} → "
+                f"~{len(enc.encode(summary_text))}"
             )
 
-            existing_summary = state.get("summarized_history", "")
-            new_summary = (
-                f"{existing_summary}\n\n[[Summary of turns 1–{len(history)-4}]]:\n{summary_text}"
-                if existing_summary
-                else f"[Summary of earlier turns]:\n{summary_text}"
-            )
-
-            updates["conversation_history"] = recent_turns
-            updates["summarized_history"] = new_summary
-
-        # 3. PRUNE GAPS
-        gaps = state.get("gaps", [])
+        gaps = state.get("gaps") or []
         if len(gaps) > 5:
             unresolved = [g for g in gaps if not g.resolved]
             resolved = [g for g in gaps if g.resolved]
-            pruned_gaps = (unresolved + resolved)[:5]
+            updates["gaps"] = (unresolved + resolved)[:5]
             logger.info(f"context_budgeting_node: gaps {len(gaps)} → 5")
-            updates["gaps"] = pruned_gaps
 
         updates["status"] = "context_budgeted"
         return updates
 
     except Exception as e:
-        logger.error(f"context_budgeting_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"context_budgeting_node: {str(e)}",
-        }
+        logger.error(f"context_budgeting_node failed: {e}")
+        return {"status": "error", "last_error": f"context_budgeting_node: {e}"}
 
 
 # ============================================================================
@@ -405,112 +322,65 @@ Return ONLY the summary, no other text."""
 # ============================================================================
 
 async def gap_analysis_node(state: StateDict) -> dict[str, Any]:
-    """
-    Identify knowledge gaps by analyzing papers against the goal.
-
-    HITL NOTE: Graph pauses AFTER this node (interrupt_after=["gap_analysis"]).
-    The full state (including gaps) is persisted to SQLite at this point.
-    The API reads state.gaps to surface questions to the user.
-    """
+    """Identify knowledge gaps. Graph PAUSES after this node."""
     try:
-        if not state.get("papers"):
-            logger.warning("gap_analysis_node: no papers to analyze")
-            return {
-                "gaps": [],
-                "status": "no_papers_to_analyze",
-            }
+        papers_to_analyze = state.get("ranked_papers") or state.get("papers") or []
+        if not papers_to_analyze:
+            return {"gaps": [], "status": "no_papers_to_analyze"}
 
-        papers_to_analyze = state.get("ranked_papers") or state["papers"]
         logger.info(f"gap_analysis_node: analyzing {len(papers_to_analyze)} papers")
 
-        gaps = await gap_analyzer_tool.coroutine(
-            papers=papers_to_analyze[:settings.max_papers_per_iteration],
-            goal=state["goal"],
-            conversation_history=state.get("conversation_history", []),
-        )
+        gaps: List[KnowledgeGap] = await gap_analyzer_tool.ainvoke({
+            "papers": papers_to_analyze[: settings.max_papers_per_iteration],
+            "goal": state.get("goal", ""),
+            "conversation_history": state.get("conversation_history", []),
+        })
 
-        logger.info(f"gap_analysis_node: identified {len(gaps)} gaps → graph will pause here (HITL)")
-
-        return {
-            "gaps": gaps,
-            "status": "gaps_identified",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.info(f"gap_analysis_node: identified {len(gaps)} gaps → will pause")
+        return {"gaps": gaps, "status": "gaps_identified"}
 
     except Exception as e:
-        logger.error(f"gap_analysis_node failed: {str(e)}")
-        return {
-            "gaps": [],
-            "status": "error",
-            "last_error": f"gap_analysis_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"gap_analysis_node failed: {e}")
+        return {"gaps": [], "status": "error", "last_error": f"gap_analysis_node: {e}"}
 
 
 # ============================================================================
-# NODE 5: CLARIFICATION_NODE  (M10 — typed ClarifyingQuestion objects)
+# NODE 5: CLARIFICATION_NODE
 # ============================================================================
 
 async def clarification_node(state: StateDict) -> dict[str, Any]:
-    """
-    Generate typed ClarifyingQuestion objects from identified gaps.
-
-    M10 change: Returns List[ClarifyingQuestion] Pydantic objects instead of
-    freeform strings. Each question has:
-      - question: str          (the question text)
-      - gap_id: str            (which KnowledgeGap it addresses)
-      - question_type: str     ("preference" | "constraint" | "clarification")
-      - required: bool         (must user answer this before agent continues?)
-
-    These typed objects are stored in state.clarifying_questions and surfaced
-    to the user via the API. The human_input_node then merges answers back.
-
-    Graph pauses here (interrupt_after=["gap_analysis"]) — this node runs
-    AFTER the human answers, as part of the resume flow.
-    """
+    """Generate typed ClarifyingQuestion objects from identified gaps."""
     try:
-        gaps = state.get("gaps", [])
+        gaps: List[KnowledgeGap] = state.get("gaps") or []
         if not gaps:
-            logger.info("clarification_node: no gaps, skipping")
             return {"status": "no_gaps_to_clarify"}
 
-        logger.info(f"clarification_node: generating typed questions for {len(gaps)} gaps")
+        logger.info(f"clarification_node: {len(gaps)} gaps → questions")
 
-        gaps_text = "\n".join([
+        gaps_text = "\n".join(
             f"- [gap_id={g.gap_id}] {g.description}" for g in gaps
-        ])
+        )
 
-        question_prompt = f"""
-The user is researching: {state['goal']}
+        prompt = f"""The user is researching: {state.get('goal', '')}
 
 Identified knowledge gaps:
 {gaps_text}
 
-Generate 2-3 targeted clarifying questions. For each question, specify:
-- question: the question text
-- gap_id: which gap_id this question addresses
-- question_type: one of "preference" | "constraint" | "clarification"
-  preference   = user's research priorities (e.g., "Do you care more about speed or accuracy?")
-  constraint   = hard limits (e.g., "Only papers from 2023 onwards?")
-  clarification = disambiguate vague goal (e.g., "Do you mean on-device or cloud inference?")
-- required: true if agent cannot continue without this answer, false otherwise
-
-Return ONLY valid JSON array:
-[
-  {{"question": "...", "gap_id": "...", "question_type": "preference", "required": true}},
-  ...
-]
-No other text.
+Generate 2-3 targeted clarifying questions. For each question include:
+- question         : the question text
+- gap_id           : which gap_id it addresses
+- question_type    : "preference" | "constraint" | "clarification"
+- required         : true if the agent cannot continue without an answer
 """
 
-        structured_llm = llm.with_structured_output(List[ClarifyingQuestion])
-
-        questions: List[ClarifyingQuestion] = await asyncio.to_thread(
-            structured_llm.invoke,
-            question_prompt,
+        result: ClarifyingQuestionList = await structured_invoke(
+            prompt, ClarifyingQuestionList
+        )
+        questions = (
+            result.questions if isinstance(result, ClarifyingQuestionList) else []
         )
 
-        logger.info(f"clarification_node: generated {len(questions)} typed questions")
+        logger.info(f"clarification_node: generated {len(questions)} questions")
 
         return {
             "clarifying_questions": questions,
@@ -522,100 +392,60 @@ No other text.
                         "gap_id": q.gap_id,
                         "question_type": q.question_type,
                         "required": q.required,
-                    }
+                    },
                 }
                 for q in questions
             ],
             "status": "awaiting_user_input",
-            "iteration_count": state["iteration_count"] + 1,
         }
 
     except Exception as e:
-        logger.error(f"clarification_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"clarification_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"clarification_node failed: {e}")
+        return {"status": "error", "last_error": f"clarification_node: {e}"}
 
 
 # ============================================================================
-# NODE 5.5: HUMAN_INPUT_NODE  (M10 — new)
+# NODE 5.5: HUMAN_INPUT_NODE
 # ============================================================================
 
 async def human_input_node(state: StateDict) -> dict[str, Any]:
-    """
-    Merge human answers into conversation_history and user_preferences.
-
-    This node runs AFTER the human resumes the graph via:
-        app.update_state(config, {"user_answers": answers})
-        app.invoke(None, config)
-
-    It reads state.user_answers (a list of dicts with question + answer),
-    and writes them into conversation_history so all subsequent nodes
-    (planning_node, gap_analysis_node) see the enriched context.
-
-    State fields read:   user_answers (injected by update_state)
-    State fields written: conversation_history (appended), user_preferences (merged)
-
-    The None in invoke(None, config) tells LangGraph: "no new user message,
-    just load the checkpoint and continue from where we paused."
-    """
+    """Merge injected user_answers into conversation_history + preferences."""
     try:
-        user_answers = state.get("user_answers", [])
-
+        user_answers = state.get("user_answers") or []
         if not user_answers:
-            logger.info("human_input_node: no user_answers in state, skipping")
             return {"status": "no_user_input"}
 
-        logger.info(f"human_input_node: merging {len(user_answers)} answers into state")
+        logger.info(f"human_input_node: merging {len(user_answers)} answers")
 
-        # Build conversation_history entries from user answers
-        new_history_entries = []
-        preference_updates = {}
+        new_entries: List[dict] = []
+        pref_updates: dict = {}
 
-        for answer_obj in user_answers:
-            question = answer_obj.get("question", "")
-            answer = answer_obj.get("answer", "")
-            question_type = answer_obj.get("question_type", "clarification")
+        for a in user_answers:
+            question = a.get("question", "")
+            answer = a.get("answer", "")
+            qtype = a.get("question_type", "clarification")
 
-            # All answers go into conversation_history
-            new_history_entries.append({
+            new_entries.append({
                 "role": "user",
                 "content": answer,
-                "metadata": {
-                    "in_response_to": question,
-                    "question_type": question_type,
-                }
+                "metadata": {"in_response_to": question, "question_type": qtype},
             })
 
-            # Constraint/preference answers ALSO update user_preferences
-            # (semantic memory — persists across future iterations)
-            if question_type in ("preference", "constraint"):
-                preference_updates[question] = answer
+            if qtype in ("preference", "constraint"):
+                pref_updates[question] = answer
 
-        # Merge into existing user_preferences (don't overwrite, update)
-        existing_prefs = state.get("user_preferences", {}) or {}
-        merged_prefs = {**existing_prefs, **preference_updates}
-
-        logger.info(
-            f"human_input_node: added {len(new_history_entries)} history entries, "
-            f"updated {len(preference_updates)} preferences"
-        )
+        merged_prefs = {**(state.get("user_preferences") or {}), **pref_updates}
 
         return {
-            "conversation_history": new_history_entries,  # reducer appends
+            "conversation_history": new_entries,
             "user_preferences": merged_prefs,
-            "user_answers": [],   # clear after consuming
+            "user_answers": [],
             "status": "user_input_merged",
         }
 
     except Exception as e:
-        logger.error(f"human_input_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"human_input_node: {str(e)}",
-        }
+        logger.error(f"human_input_node failed: {e}")
+        return {"status": "error", "last_error": f"human_input_node: {e}"}
 
 
 # ============================================================================
@@ -623,29 +453,24 @@ async def human_input_node(state: StateDict) -> dict[str, Any]:
 # ============================================================================
 
 async def synthesis_node(state: StateDict) -> dict[str, Any]:
-    """
-    Generate the final research brief from collected papers and insights.
-
-    Fix (M9): brief is explicitly returned in state update.
-    Previously brief was created but never written back → silent data loss.
-    """
+    """Generate the final ResearchBrief."""
     try:
-        papers = state.get("ranked_papers") or state.get("papers", [])
-        gaps = state.get("gaps", [])
+        papers: List[RankedPaper] = (
+            state.get("ranked_papers") or state.get("papers") or []
+        )
+        gaps: List[KnowledgeGap] = state.get("gaps") or []
 
-        logger.info(f"synthesis_node: synthesizing brief from {len(papers)} papers")
+        logger.info(f"synthesis_node: synthesizing from {len(papers)} papers")
 
-        papers_text = "\n".join([
-            f"{i+1}. {p.title}\n   Citations: {p.citation_count}, Score: {p.composite_rank_score:.2f}"
+        papers_text = "\n".join(
+            f"{i+1}. {p.title}  (cit={p.citation_count}, score={p.composite_rank_score:.2f})"
             for i, p in enumerate(papers[:10])
-        ])
+        )
+        gaps_text = "\n".join(f"- {g.description}" for g in gaps[:5])
 
-        gaps_text = "\n".join([f"- {g.description}" for g in gaps[:5]])
+        prompt = f"""You are a research synthesizer.
 
-        synthesis_prompt = f"""
-You are a research synthesizer. Create a brief that summarizes the research.
-
-Goal: {state['goal']}
+Goal: {state.get('goal', '')}
 
 Top Papers ({len(papers)} collected):
 {papers_text}
@@ -653,43 +478,25 @@ Top Papers ({len(papers)} collected):
 Knowledge Gaps Identified:
 {gaps_text}
 
-Create a ResearchBrief with:
-1. Executive summary (2-3 sentences)
-2. 3-5 key findings
-3. Remaining gaps (what we still don't know)
-4. Next steps for deeper research
-
-Return ONLY valid JSON with these fields:
-- executive_summary: str
-- key_findings: list[str]
-- remaining_gaps: list[str]
-- next_steps: list[str]
-
-No other text.
+Produce a ResearchBrief containing:
+- executive_summary  (2-3 sentences)
+- key_findings       (3-5 bullet items)
+- remaining_gaps     (what we still don't know)
+- next_steps         (concrete follow-up searches)
 """
 
-        structured_llm = llm.with_structured_output(ResearchBrief)
+        brief: ResearchBrief = await structured_invoke(prompt, ResearchBrief)
 
-        brief = await asyncio.to_thread(
-            structured_llm.invoke,
-            synthesis_prompt,
-        )
-
-        brief.iterations_taken = state["iteration_count"]
+        brief.iterations_taken = state.get("iteration_count", 0)
         brief.total_papers_found = len(papers)
         brief.top_papers = papers[:20]
 
-        logger.info(f"synthesis_node: created brief with {len(brief.key_findings)} findings")
+        logger.info(
+            f"synthesis_node: brief done — {len(brief.key_findings)} findings"
+        )
 
-        return {
-            "research_brief": brief,
-            "status": "complete",
-        }
+        return {"research_brief": brief, "status": "complete"}
 
     except Exception as e:
-        logger.error(f"synthesis_node failed: {str(e)}")
-        return {
-            "status": "error",
-            "last_error": f"synthesis_node: {str(e)}",
-            "iteration_count": state["iteration_count"] + 1,
-        }
+        logger.error(f"synthesis_node failed: {e}")
+        return {"status": "error", "last_error": f"synthesis_node: {e}"}

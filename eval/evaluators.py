@@ -15,7 +15,6 @@ import re
 import json
 from typing import Any
 from app.schemas.models import ResearchBrief, ClarifyingQuestion, KnowledgeGap
-from app.services.llm import get_llm
 import logging
 
 logger = logging.getLogger(__name__)
@@ -75,6 +74,8 @@ async def research_quality_evaluator(
             "breakdown": {"coverage": int, "relevance": int, "gap_identification": int}
         }
     """
+    from app.services.llm import get_llm
+
     llm = get_llm()
 
     prompt = RESEARCH_QUALITY_PROMPT.format(
@@ -162,6 +163,8 @@ async def question_quality_evaluator(
     """
     if not questions:
         return {"score": 0.0, "raw_score": 0, "breakdown": {}, "error": "no questions"}
+
+    from app.services.llm import get_llm
 
     llm = get_llm()
 

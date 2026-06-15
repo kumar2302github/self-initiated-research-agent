@@ -1,75 +1,87 @@
-"""
-LangGraph state definition with TypedDict and reducers.
+# app/graph/state.py
 
-Converts Pydantic AgentState into a TypedDict that LangGraph understands,
-with reducer annotations that define how state merges when multiple nodes
-update the same fields.
+"""
+LangGraph state definition (TypedDict + reducers).
+
+This is the SHAPE LangGraph sees. Pydantic models in schemas/models.py
+are the data shapes; this file defines how state merges across nodes.
 """
 
-from typing import Annotated, TypedDict, Optional, List, Any
-from typing_extensions import TypedDict as TypedDictExt
+from typing import Annotated, List, Optional, Any, Dict
+from typing_extensions import TypedDict
 import operator
+
 from app.schemas.models import (
-    AgentState,
     RankedPaper,
     KnowledgeGap,
     ResearchStrategy,
+    ClarifyingQuestion,
+    ResearchBrief,
 )
 
 
-def merge_papers(existing: List[RankedPaper], new: List[RankedPaper]) -> List[RankedPaper]:
-    """
-    Custom reducer: accumulate papers across iterations, deduplicate by arxiv_id.
-    operator.add would blindly append — this prevents duplicates on re-runs.
-    """
+# ── REDUCERS ──────────────────────────────────────────────────────────────────
+
+def merge_papers(
+    existing: List[RankedPaper], new: List[RankedPaper]
+) -> List[RankedPaper]:
+    """Accumulate papers across iterations, deduplicating by arxiv_id."""
+    if not existing:
+        return list(new or [])
+    if not new:
+        return list(existing)
     seen = {p.arxiv_id for p in existing}
-    deduped = [p for p in new if p.arxiv_id not in seen]
-    return existing + deduped
+    return list(existing) + [p for p in new if p.arxiv_id not in seen]
 
 
-class StateDict(TypedDictExt):
+def replace_gaps(
+    existing: List[KnowledgeGap], new: List[KnowledgeGap]
+) -> List[KnowledgeGap]:
     """
-    LangGraph state definition.
-    
-    Reducers define how state merges when multiple nodes update the same field:
-    - List fields: use custom reducers or operator.add to APPEND (don't overwrite)
-    - Other fields: default behavior is OVERWRITE (last node wins)
+    Gaps are recomputed every iteration — REPLACE, do not append.
+    If a node returns no gaps (empty list / None), keep existing.
     """
-    
-    # --- GOAL & CONTEXT ---
+    if new is None or new == []:
+        return existing or []
+    return list(new)
+
+
+# ── STATE ─────────────────────────────────────────────────────────────────────
+
+class StateDict(TypedDict, total=False):
+    """LangGraph state. total=False so nodes can return partial updates."""
+
+    # Goal & context
     goal: str
-    user_preferences: dict
-    
-    # --- PLANNING ---
+    user_preferences: Dict[str, Any]
+
+    # Planning
     strategy: Optional[ResearchStrategy]
-    
-    # --- PAPERS & RANKING ---
-    # Custom reducer: accumulates across iterations, deduplicates by arxiv_id
+
+    # Papers — dedup-append across iterations
     papers: Annotated[List[RankedPaper], merge_papers]
-    
-    # Separate field for ranked/sorted view — ranking_node writes here, not to papers
     ranked_papers: Optional[List[RankedPaper]]
-    
-    # --- KNOWLEDGE GAPS ---
-    # Reducer: operator.add appends gaps
-    gaps: Annotated[List[KnowledgeGap], operator.add]
-    
-    # --- CONVERSATION HISTORY ---
-    # Reducer: operator.add appends messages
-    conversation_history: Annotated[List[dict], operator.add]
-    
-    # --- ITERATION TRACKING ---
+
+    # Gaps — replace each iteration
+    gaps: Annotated[List[KnowledgeGap], replace_gaps]
+
+    # Memory
+    conversation_history: Annotated[List[Dict[str, Any]], operator.add]
+    summarized_history: Optional[str]
+
+    # Iteration + control
     iteration_count: int
     max_iterations: int
-    
-    # --- STATUS & CONTROL ---
     status: str
     last_error: Optional[str]
-    
-    # --- SEARCH HISTORY (for loop detection) ---
-    # Reducer: operator.add appends queries
+
+    # Search history (loop detection)
     search_queries_tried: Annotated[List[str], operator.add]
     failed_searches: Annotated[List[str], operator.add]
-    
-    # --- CONTEXT MANAGEMENT ---
-    summarized_history: Optional[str]
+
+    # HITL
+    clarifying_questions: Optional[List[ClarifyingQuestion]]
+    user_answers: Optional[List[Dict[str, Any]]]
+
+    # Output
+    research_brief: Optional[ResearchBrief]
